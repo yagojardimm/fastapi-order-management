@@ -1,14 +1,15 @@
 import asyncio
 import logging
-from uuid import uuid4
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, status
 from typing import List
 
-from app.models import OrderCreate, Order, OrderStatus
-from app.database import connect_to_mongo, close_mongo_connection, get_collection
-from app.queue_publisher import rabbitmq_publisher
+from fastapi import FastAPI, HTTPException, Query, status
+
+from app.database import close_mongo_connection, connect_to_mongo
 from app.kafka_publisher import kafka_publisher
+from app.models import Order, OrderCreate
+from app.queue_publisher import rabbitmq_publisher
+from app.services.order_service import order_service
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -25,7 +26,7 @@ async def connect_services_with_retry():
             logger.info("MongoDB conectado.")
             break
         except Exception as e:
-            logger.warning(f"Falha MongoDB (tentativa {i+1}/{max_retries}): {e}")
+            logger.warning(f"Falha MongoDB (tentativa {i + 1}/{max_retries}): {e}")
             if i == max_retries - 1:
                 raise e
             await asyncio.sleep(retry_delay)
@@ -37,7 +38,7 @@ async def connect_services_with_retry():
             logger.info("RabbitMQ conectado.")
             break
         except Exception as e:
-            logger.warning(f"Falha RabbitMQ (tentativa {i+1}/{max_retries}): {e}")
+            logger.warning(f"Falha RabbitMQ (tentativa {i + 1}/{max_retries}): {e}")
             if i == max_retries - 1:
                 raise e
             await asyncio.sleep(retry_delay)
@@ -49,7 +50,7 @@ async def connect_services_with_retry():
             logger.info("Kafka conectado.")
             break
         except Exception as e:
-            logger.warning(f"Falha Kafka (tentativa {i+1}/{max_retries}): {e}")
+            logger.warning(f"Falha Kafka (tentativa {i + 1}/{max_retries}): {e}")
             if i == max_retries - 1:
                 raise e
             await asyncio.sleep(retry_delay)
@@ -68,9 +69,9 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="API de Gerenciamento de Pedidos",
-    description="API para cadastro e consulta de pedidos, com MongoDB, RabbitMQ e Kafka.",
-    version="1.0.0",
-    lifespan=lifespan
+    description="API assíncrona orientada a eventos para cadastro e consulta de pedidos, com MongoDB, RabbitMQ e Kafka.",
+    version="1.1.0",
+    lifespan=lifespan,
 )
 
 
@@ -81,71 +82,26 @@ async def health_check():
 
 @app.post("/pedidos", response_model=Order, status_code=status.HTTP_201_CREATED)
 async def criar_pedido(order_in: OrderCreate):
-    order_id = str(uuid4())
-
-    order_doc = {
-        "_id": order_id,
-        "client_name": order_in.client_name,
-        "product_name": order_in.product_name,
-        "quantity": order_in.quantity,
-        "status": OrderStatus.PENDENTE.value
-    }
-
     try:
-        collection = get_collection()
-        await collection.insert_one(order_doc)
-
-        # publica no rabbit e no kafka
-        await rabbitmq_publisher.publish_order_created(
-            order_id=order_id,
-            client_name=order_in.client_name,
-            product_name=order_in.product_name
-        )
-
-        order_data = {
-            "id": order_id,
-            "client_name": order_in.client_name,
-            "product_name": order_in.product_name,
-            "quantity": order_in.quantity,
-            "status": OrderStatus.PENDENTE.value
-        }
-        await kafka_publisher.publish_order_event("pedido_criado", order_data)
-
-        return Order(
-            id=order_id,
-            client_name=order_in.client_name,
-            product_name=order_in.product_name,
-            quantity=order_in.quantity,
-            status=OrderStatus.PENDENTE
-        )
-    except Exception as e:
-        logger.error(f"Erro ao cadastrar pedido: {e}")
+        return await order_service.create_order(order_in)
+    except Exception:
+        logger.exception("Erro ao cadastrar pedido")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Erro ao processar pedido: {str(e)}"
+            detail="Erro interno ao processar pedido.",
         )
 
 
 @app.get("/pedidos", response_model=List[Order])
-async def listar_pedidos():
+async def listar_pedidos(
+    skip: int = Query(default=0, ge=0, description="Quantidade de registros a pular"),
+    limit: int = Query(default=20, ge=1, le=100, description="Limite máximo de registros retornados"),
+):
     try:
-        collection = get_collection()
-        cursor = collection.find()
-        orders = []
-        async for doc in cursor:
-            orders.append(
-                Order(
-                    id=doc["_id"],
-                    client_name=doc["client_name"],
-                    product_name=doc["product_name"],
-                    quantity=doc["quantity"],
-                    status=OrderStatus(doc["status"])
-                )
-            )
-        return orders
-    except Exception as e:
-        logger.error(f"Erro ao listar pedidos: {e}")
+        return await order_service.list_orders(skip=skip, limit=limit)
+    except Exception:
+        logger.exception("Erro ao listar pedidos")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Erro ao listar pedidos: {str(e)}"
+            detail="Erro interno ao listar pedidos.",
         )
